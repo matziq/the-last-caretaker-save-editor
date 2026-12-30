@@ -827,6 +827,123 @@ def survival_enhancer_entries(document: SaveDocument) -> list[tuple[str, Entry]]
     return [(label, entry) for label, entry in enhancer_points_entries(document) if label in SURVIVAL_ENHANCERS]
 
 
+# Player enhancer data assets shipped with game v8.0 and their in-game names.
+# The game serializes an enhancer in ``GameProgress.Enhancers`` only once it
+# has been granted, so v8's Load Bearing and Thermal Insulation are absent
+# from older saves until they are added.
+PLAYER_ENHANCERS = {
+    "DA_Enhancer_Character_Battery": "Battery",
+    "DA_Enhancer_Character_Engineering": "Engineering",
+    "DA_Enhancer_Character_FieldMedic": "Field Medic",
+    "DA_Enhancer_Character_HaulMastery": "Haul Mastery",
+    "DA_Enhancer_Character_Improved_Hydraulics": "Improved Hydraulics",
+    "DA_Enhancer_Character_LoadBearing": "Load Bearing",
+    "DA_Enhancer_Character_Power_Management": "Power Management",
+    "DA_Enhancer_Character_Pressure": "Pressure",
+    "DA_Enhancer_Character_Scrapper": "Scrapper",
+    "DA_Enhancer_Character_ShockAbsorber": "Shock Absorber",
+    "DA_Enhancer_Character_ThermalInsulation": "Thermal Insulation",
+    "DA_Enhancer_Character_Vitality": "Vitality",
+    "DA_Enhancer_Equipment_Handling": "Equipment Handling",
+}
+ENHANCER_ASSET_TYPE = "Enhancer"
+DEFAULT_ADDED_ENHANCER_POINTS = 100
+_ENHANCERS_TAG = b"\x0a\x00\x00\x00Enhancers\x00"
+
+
+def build_enhancer_entry(asset_name: str, points: int) -> bytes:
+    """Serialize one ``Enhancers`` map entry (PrimaryAssetId -> VoyageEnhancerData)."""
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,128}", asset_name):
+        raise ValueError(f"Unsupported asset name {asset_name!r}")
+    if not -2**31 <= int(points) < 2**31:
+        raise ValueError(f"Enhancer points out of range: {points}")
+    name_type = _pack_type("NameProperty")
+    type_struct = _pack_type(
+        "StructProperty", _pack_type("PrimaryAssetType", _pack_type("/Script/CoreUObject")))
+    type_payload = _pack_tag("Name", name_type, _pack_fstring(ENHANCER_ASSET_TYPE)) + _pack_fstring("None")
+    key = (
+        _pack_tag("PrimaryAssetType", type_struct, type_payload)
+        + _pack_tag("PrimaryAssetName", name_type, _pack_fstring(asset_name))
+        + _pack_fstring("None")
+    )
+    value = (
+        _pack_tag("Points", _pack_type("IntProperty"), struct.pack("<i", int(points)))
+        + _pack_fstring("None")
+    )
+    return key + value
+
+
+def find_enhancers_map(raw: bytes) -> int:
+    """Return the tag offset of the single ``Enhancers`` (VoyageEnhancerData) map."""
+    found = []
+    for match in re.finditer(re.escape(_ENHANCERS_TAG), raw):
+        try:
+            tag, _ = voyage_gvas.read_tag(raw, match.start())
+        except voyage_gvas.GvasError:
+            continue
+        if (tag is not None and tag.type_name == "MapProperty"
+                and len(tag.type.children) == 2
+                and tag.type.children[1].first is not None
+                and tag.type.children[1].first.name == "VoyageEnhancerData"):
+            found.append(match.start())
+    if len(found) != 1:
+        raise SaveFormatError(f"Expected one Enhancers map, found {len(found)}")
+    return found[0]
+
+
+def saved_enhancers(raw: bytes) -> dict[str, dict]:
+    """``{enhancer asset name: {"Points": ...}}`` for every saved enhancer."""
+    tag = voyage_gvas.find_path(raw, find_enhancers_map(raw))[-1]
+    _num_remove, entries = voyage_gvas.parse_map(raw, tag)
+    out: dict[str, dict] = {}
+    for entry in entries:
+        name = voyage_gvas._flatten(raw, entry.key, "", {}).get("PrimaryAssetName")
+        if name:
+            out[str(name)] = voyage_gvas.entry_values(raw, entry)
+    return out
+
+
+def missing_enhancers(document: SaveDocument) -> list[str]:
+    """Known player enhancers that this save has not serialized yet."""
+    present = {name.casefold() for name in saved_enhancers(document.raw)}
+    return [name for name in PLAYER_ENHANCERS if name.casefold() not in present]
+
+
+def add_enhancers(
+    document: SaveDocument,
+    assets: Iterable[str],
+    points: int = DEFAULT_ADDED_ENHANCER_POINTS,
+    *,
+    make_backup: bool = True,
+    max_backups: int = 20,
+) -> tuple[list[str], Path | None]:
+    """Insert ``Enhancers`` records for known, absent enhancers and write the save."""
+    current = document.path.read_bytes()
+    current_raw, current_chunk_size = decompress_container(current)
+    if current_raw != document.raw:
+        raise RuntimeError("Save changed on disk since it was loaded; reload before editing")
+    raw = document.raw
+    existing = saved_enhancers(raw)
+    present = {name.casefold() for name in existing}
+    wanted = list(dict.fromkeys(assets))
+    unknown = [name for name in wanted if name not in PLAYER_ENHANCERS]
+    if unknown:
+        raise ValueError(f"Unknown enhancer(s): {', '.join(unknown)}")
+    missing = [name for name in wanted if name.casefold() not in present]
+    if not missing:
+        return [], None
+    blobs = [build_enhancer_entry(name, points) for name in missing]
+    new_raw = voyage_gvas.append_map_entries(raw, find_enhancers_map(raw), blobs)
+    validate_raw_save(new_raw)
+    after = saved_enhancers(new_raw)
+    if (len(after) != len(existing) + len(missing)
+            or any(after.get(name, {}).get("Points") != int(points) for name in missing)
+            or any(after.get(name) != values for name, values in existing.items())):
+        raise RuntimeError("Enhancer records did not verify after insertion")
+    backup = _write_raw(document, new_raw, current_chunk_size, make_backup, max_backups)
+    return missing, backup
+
+
 # Player SurvivalAttributes that a trainer can pin so they never drop.
 # ``Level`` is the caretaker's energy/power meter (distinct from the integer
 # caretaker ``Level`` progression field). Normal values come from an untouched

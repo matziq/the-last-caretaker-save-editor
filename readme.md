@@ -928,6 +928,19 @@ itself, but some enhancers gate a mechanic rather than a pure stat — e.g. a
 scrapping items stop working — so raise these gradually and verify the
 related mechanic still works in game.
 
+Game v8.0 ("Project Crossing") adds two player enhancers: **Load Bearing**
+(`DA_Enhancer_Character_LoadBearing`, reduces the weight of objects stowed on
+your back) and **Thermal Insulation**
+(`DA_Enhancer_Character_ThermalInsulation`, reduces cold damage and cold
+slowdown). The game writes an enhancer into `GameProgress.Enhancers` only once
+it has been granted, so older and in-progress saves have no row for them.
+**Progress → Add Missing Enhancers...** inserts any of the 13 known v8 player
+enhancers the save lacks, with a Points value you choose (default 100). It
+creates a backup first and reloads, and the new rows are then editable like the
+others. This is a structural edit. Both enhancers are resistances, so very
+large values have not been verified in game. If the game rejects the save,
+restore the backup.
+
 ## Robot charge
 
 The game executable defines `EVoyageSurvivalAttributeType::Charge` alongside

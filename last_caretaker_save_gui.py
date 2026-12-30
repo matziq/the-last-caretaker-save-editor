@@ -1216,6 +1216,9 @@ class LastCaretakerEditor(tk.Tk):
         ttk.Button(
             actions, text="Boost Health/Energy Enhancers...", command=self._boost_survival_enhancers
         ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
+            actions, text="Add Missing Enhancers...", command=self._add_missing_enhancers
+        ).pack(side=tk.LEFT, padx=2)
 
     def _build_inventory(self) -> None:
         toolbar = ttk.Frame(self.inventory_tab)
@@ -2709,6 +2712,57 @@ class LastCaretakerEditor(tk.Tk):
         self._purge(lambda doc: save_io.purge_items(
             doc, duplicates, player_only=False, make_backup=False,
             max_backups=keep))
+
+    @_not_while_pumping
+    def _add_missing_enhancers(self) -> None:
+        """Insert known v8 enhancers (e.g. Load Bearing) that the save lacks."""
+        if not self._structural_guard():
+            return
+        try:
+            missing = save_io.missing_enhancers(self.document)
+        except Exception as exc:
+            messagebox.showerror("Enhancers unavailable", str(exc))
+            return
+        if not missing:
+            self.status_var.set("All known enhancers are already in this save")
+            return
+        names = [save_io.PLAYER_ENHANCERS[name] for name in missing]
+        value = simpledialog.askstring(
+            "Add missing enhancers",
+            "Add these enhancers to the save:\n\n" + "\n".join(names)
+            + "\n\nPoints for each (edit them individually afterward). "
+            "A backup is created first; restore it if the game rejects the save.",
+            initialvalue=str(save_io.DEFAULT_ADDED_ENHANCER_POINTS),
+            parent=self,
+        )
+        if value is None:
+            return
+        try:
+            points = int(value.strip())
+            if not 0 <= points < 2**31:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid value", "Points must be a whole number from 0 to 2147483647.")
+            return
+        keep = max(1, self.keep_var.get())
+        with _busy_ui(self, "Adding enhancers..."):
+            try:
+                added, backup = _run_in_background(
+                    self, save_io.add_enhancers, self.document, missing, points,
+                    make_backup=True, max_backups=keep)
+            except Exception as exc:
+                messagebox.showerror("Add enhancers failed", str(exc))
+                return
+            loaded = self._load(self.document.path, confirm_discard=False)
+        if not loaded:
+            self.status_var.set(
+                "Enhancers were saved, but reload failed. Reload this save before editing again.")
+            return
+        self.status_var.set(
+            f"Added {', '.join(save_io.PLAYER_ENHANCERS[name] for name in added)}"
+            + (f"; backup: {backup.name}" if backup else ""))
+        if added:
+            _report_saved(self, self.document.path)
 
     @_not_while_pumping
     def _mark_blueprints_scanned(self) -> None:

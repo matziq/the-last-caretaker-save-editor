@@ -806,6 +806,54 @@ class MarkBlueprintsGuiTests(unittest.TestCase):
         self.info.assert_not_called()
 
 
+class AddEnhancersGuiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.info = self.enterContext(patch.object(gui.messagebox, "showinfo"))
+
+    def _app(self, events: list[str]):
+        return SimpleNamespace(
+            document=SimpleNamespace(path=Path("x.sav")),
+            keep_var=SimpleNamespace(get=lambda: 5),
+            status_var=SimpleNamespace(set=lambda value: events.append(f"status:{value}")),
+            _structural_guard=lambda: True,
+            _load=lambda path, *, confirm_discard: events.append("reload") or True,
+        )
+
+    def test_confirmed_adds_missing_with_chosen_points_then_reloads(self) -> None:
+        events: list[str] = []
+        app = self._app(events)
+        missing = ["DA_Enhancer_Character_LoadBearing", "DA_Enhancer_Character_ThermalInsulation"]
+        with patch.object(gui.save_io, "missing_enhancers", return_value=missing), \
+                patch.object(gui.save_io, "add_enhancers", return_value=(missing, None)) as add, \
+                patch.object(gui.simpledialog, "askstring", return_value=" 300 ") as ask:
+            gui.LastCaretakerEditor._add_missing_enhancers(app)
+        self.assertIn("Load Bearing\nThermal Insulation", ask.call_args.args[1])
+        add.assert_called_once_with(app.document, missing, 300, make_backup=True, max_backups=5)
+        self.assertEqual(["reload", "status:Added Load Bearing, Thermal Insulation"], events)
+        self.info.assert_called_once_with("Saved", "Saved successfully.\n\nx.sav", parent=app)
+
+    def test_cancel_or_invalid_points_write_nothing(self) -> None:
+        for answer in (None, "-1", "lots"):
+            with self.subTest(answer=answer):
+                app = self._app([])
+                with patch.object(gui.save_io, "missing_enhancers",
+                                  return_value=["DA_Enhancer_Character_LoadBearing"]), \
+                        patch.object(gui.save_io, "add_enhancers") as add, \
+                        patch.object(gui.simpledialog, "askstring", return_value=answer), \
+                        patch.object(gui.messagebox, "showerror"):
+                    gui.LastCaretakerEditor._add_missing_enhancers(app)
+                add.assert_not_called()
+
+    def test_nothing_missing_reports_without_prompt(self) -> None:
+        events: list[str] = []
+        app = self._app(events)
+        with patch.object(gui.save_io, "missing_enhancers", return_value=[]), \
+                patch.object(gui.simpledialog, "askstring") as ask:
+            gui.LastCaretakerEditor._add_missing_enhancers(app)
+        ask.assert_not_called()
+        self.assertEqual(["status:All known enhancers are already in this save"], events)
+
+
 class BusyUiTests(unittest.TestCase):
     @staticmethod
     def _app(events: list[str]):
@@ -3245,7 +3293,8 @@ class NotWhilePumpingTests(unittest.TestCase):
     def test_every_long_running_command_is_guarded(self) -> None:
         for name in (
             "_load", "_reload", "_repair_and_top_off", "_purge_empty_slots",
-            "_remove_duplicate_stacks", "_mark_blueprints_scanned", "_purge", "_save",
+            "_remove_duplicate_stacks", "_mark_blueprints_scanned", "_add_missing_enhancers",
+            "_purge", "_save",
             "_create_backup", "_restore_backup", "_copy_autosave_to_manual",
         ):
             with self.subTest(command=name):
@@ -4250,6 +4299,50 @@ class StructureTests(unittest.TestCase):
                 [(i.asset, i.location, i.count) for i in document.items],
                 [(i.asset, i.location, i.count) for i in reloaded.items])
             self.assertEqual(([], None), editor.mark_blueprints_scanned(reloaded, make_backup=False))
+
+    def test_enhancer_entries_rebuild_and_missing_ones_round_trip(self) -> None:
+        source = self._document()
+        raw = source.raw
+        tag = gvas.find_path(raw, editor.find_enhancers_map(raw))[-1]
+        _num_remove, entries = gvas.parse_map(raw, tag)
+        self.assertTrue(entries)
+        for entry in entries:
+            key = gvas._flatten(raw, entry.key, "", {})
+            rebuilt = editor.build_enhancer_entry(
+                key["PrimaryAssetName"], gvas.entry_values(raw, entry)["Points"])
+            self.assertEqual(raw[entry.start:entry.end], rebuilt)
+        missing = editor.missing_enhancers(source)
+        if not missing:
+            self.skipTest("save already has every known enhancer")
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / source.path.name
+            target.write_bytes(source.path.read_bytes())
+            document = editor.load_save(target)
+            before = editor.saved_enhancers(document.raw)
+            added, _backup = editor.add_enhancers(document, missing, 250, make_backup=False)
+            self.assertEqual(missing, added)
+            reloaded = editor.load_save(target)
+            after = editor.saved_enhancers(reloaded.raw)
+            self.assertEqual({**before, **{name: {"Points": 250} for name in added}}, after)
+            self.assertEqual([], editor.missing_enhancers(reloaded))
+            self.assertEqual(
+                [(i.asset, i.location, i.count) for i in document.items],
+                [(i.asset, i.location, i.count) for i in reloaded.items])
+            labels = dict(editor.enhancer_points_entries(reloaded))
+            name = added[0]
+            label = next(label for label in labels if label.replace(" ", "")
+                         == name.removeprefix("DA_Enhancer_").replace("_", ""))
+            editor.save_changes(reloaded, [(labels[label], 777)], make_backup=False)
+            final = editor.load_save(target)
+            edited = editor.saved_enhancers(final.raw)
+            self.assertEqual({**after, name: {"Points": 777}}, edited)
+            self.assertEqual(([], None), editor.add_enhancers(final, missing, make_backup=False))
+
+    def test_add_enhancers_rejects_unknown_names(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unknown enhancer"):
+            editor.add_enhancers(self._document(), ["DA_Enhancer_Made_Up"], make_backup=False)
+        with self.assertRaises(ValueError):
+            editor.build_enhancer_entry("bad name\x00", 1)
 
     def test_tree_walk_finds_player_inventory(self) -> None:
         document = self._document()
